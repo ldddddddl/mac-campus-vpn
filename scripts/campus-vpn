@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_VERSION="1.2.0"
 KEYCHAIN_SERVICE="mac-campus-vpn"
 CONFIG_DIR="$HOME/.config/campus-vpn"
 CONFIG_FILE="$CONFIG_DIR/config.toml"
@@ -9,6 +10,15 @@ STATE_DIR="$HOME/.local/state/campus-vpn"
 PID_FILE="$STATE_DIR/campus-vpn.pid"
 LOG_FILE="$STATE_DIR/campus-vpn.log"
 LOCK_DIR="$STATE_DIR/start.lock"
+DEFAULT_START_TIMEOUT=10
+DEFAULT_CHECK_TIMEOUT=5
+DEFAULT_CHECK_TARGET=""
+STUCK_SECONDS=30
+
+LOCK_HELD=0
+ASSUME_YES=0
+PIDS=()
+STATE=""
 
 # 从配置文件读取 socks_bind（默认 127.0.0.1:11080）
 get_socks_host_port() {
@@ -29,15 +39,58 @@ get_socks_host_port
 
 usage() {
   cat <<'EOF'
-Usage:
-  campus-vpn [start]  Start campus VPN in background (safe to close Terminal; skipped if already running)
-  campus-vpn stop     Stop all VPN instances & wipe session logs (SSH auto-switches back to direct mode)
-  campus-vpn status   Check whether VPN is running / connecting
-  campus-vpn logs     Show recent VPN logs
-  campus-vpn fg       Run VPN in foreground (for interactive debugging; skipped if already running)
-  campus-vpn setup    Configure VPN gateway & store credentials securely in macOS Keychain
-  campus-vpn remove   Remove stored credentials from macOS Keychain
+用法: campus-vpn [命令] [选项]
+
+命令:
+  start (默认)        后台连接校园网 VPN；已在运行/登录中则保留现有实例，不重复启动
+      -t, --timeout 秒    等待 SOCKS5 端口就绪的最长时间（默认 10）
+      -f, --force         强制重启（等同于 restart）
+      -y, --yes           配合 --force：有连接正在使用 VPN 时跳过确认
+  restart             停止全部旧实例并重新登录（睡眠唤醒/切换网络后"连着但不通"时使用）
+      -t, --timeout 秒    同上
+      -y, --yes           有 SSH 等连接正在使用 VPN 时跳过确认
+  stop                停止全部实例并清空会话日志（回到校内时使用）
+      -y, --yes           有连接正在使用 VPN 时跳过确认
+      --keep-logs         保留日志（排查问题时使用）
+  status              查看运行状态
+      -v, --verbose       显示详细信息（运行时长、网关、账号、日志、活动连接）
+      -q, --quiet         不输出，仅返回退出码：0 运行中 / 1 未运行 / 2 登录中 / 3 端口被占用
+  check [主机:端口]   健康检查：进程 → 端口 → 通过隧道实际连接目标
+      -t, --timeout 秒    隧道连接测试超时（默认 5）
+                          未指定目标时依次使用环境变量 CAMPUS_VPN_CHECK_TARGET、脚本内默认目标
+  logs                查看日志
+      -n, --lines 行数    显示最近 N 行（默认 50）
+      -f, --follow        持续跟踪输出（Ctrl+C 退出）
+  fg                  前台运行（需要交互输入验证码或调试时使用）
+  setup               配置 VPN 账号并存入 macOS 钥匙串
+  remove              从 macOS 钥匙串删除已保存的凭据
+  version             显示版本（也可用 -V / --version）
+  help                显示本帮助（也可用 -h / --help）
+
+示例:
+  campus-vpn                     连接（已连接则保持不变）
+  campus-vpn restart -y          断线后一键重连
+  campus-vpn check 10.0.0.1:22   检查隧道能否连到某台校内服务器
+  campus-vpn status -v           查看详细状态
+  campus-vpn logs -f             实时查看日志
 EOF
+}
+
+usage_error() {
+  echo "campus-vpn: $*" >&2
+  echo "运行 campus-vpn help 查看用法。" >&2
+  exit 64
+}
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+require_positive_int() {
+  if [[ ! "${2:-}" =~ ^[0-9]+$ ]] || (( 10#$2 <= 0 )); then
+    usage_error "$1 需要一个正整数，收到: '${2:-}'"
+  fi
 }
 
 is_listening() {
@@ -92,46 +145,158 @@ find_running_pids() {
   fi
 }
 
+load_pids() {
+  local pid
+  PIDS=()
+  while IFS= read -r pid; do
+    if [[ -n "$pid" ]]; then
+      PIDS+=("$pid")
+    fi
+  done < <(find_running_pids)
+}
+
+# 计算当前状态：running / connecting / occupied / stopped
+compute_state() {
+  load_pids
+  if (( ${#PIDS[@]} > 0 )); then
+    if is_listening; then STATE="running"; else STATE="connecting"; fi
+  elif is_listening; then
+    STATE="occupied"
+  else
+    STATE="stopped"
+  fi
+}
+
 listener_owner() {
   lsof -nP -iTCP:"$SOCKS_PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR==2 {print $1 " (PID " $2 ")"; exit}' || true
 }
 
-# 启动前检测：返回 0=已有实例在运行/连接中；1=未运行，可以启动；2=端口被其他程序占用
-check_existing() {
-  local pids=() pid pid_list owner
-  while IFS= read -r pid; do
-    [[ -n "$pid" ]] && pids+=("$pid")
-  done < <(find_running_pids)
+proc_age_seconds() {
+  local et days=0 h=0 m=0 s=0 a b c
+  et="$(ps -o etime= -p "$1" 2>/dev/null | tr -d ' ' || true)"
+  if [[ -z "$et" ]]; then
+    echo 0
+    return
+  fi
+  if [[ "$et" == *-* ]]; then
+    days="${et%%-*}"
+    et="${et#*-}"
+  fi
+  IFS=: read -r a b c <<< "$et"
+  if [[ -n "${c:-}" ]]; then
+    h="$a"; m="$b"; s="$c"
+  else
+    m="$a"; s="${b:-0}"
+  fi
+  echo $(( 10#$days * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+}
 
-  if (( ${#pids[@]} > 0 )); then
-    pid_list="${pids[*]}"
-    if (( ${#pids[@]} > 1 )); then
-      echo "⚠️  检测到 ${#pids[@]} 个 campus-vpn 实例同时存在（PID: ${pid_list}），建议执行 campus-vpn stop 全部清理后再启动。" >&2
-    fi
-    if is_listening; then
-      echo "campus-vpn 已在运行中（PID: ${pid_list}，${SOCKS_HOST}:${SOCKS_PORT} 已监听），无需重复启动。"
-    else
-      echo "campus-vpn 正在启动/登录中（PID: ${pid_list}，${SOCKS_HOST}:${SOCKS_PORT} 尚未就绪），无需重复启动。"
-      echo "可运行 campus-vpn logs 查看进度；若长时间卡住，请先 campus-vpn stop 再重新启动。"
-    fi
+format_duration() {
+  local t="$1"
+  if (( t >= 86400 )); then
+    echo "$(( t / 86400 ))天$(( t % 86400 / 3600 ))小时"
+  elif (( t >= 3600 )); then
+    echo "$(( t / 3600 ))小时$(( t % 3600 / 60 ))分"
+  elif (( t >= 60 )); then
+    echo "$(( t / 60 ))分$(( t % 60 ))秒"
+  else
+    echo "${t}秒"
+  fi
+}
+
+# 列出正在通过 VPN SOCKS5 端口的客户端连接（如 SSH 的 ProxyCommand nc），每行一个命令名
+active_client_names() {
+  local ex=" ${PIDS[*]:-} "
+  lsof -nP -iTCP@"$SOCKS_HOST":"$SOCKS_PORT" -sTCP:ESTABLISHED 2>/dev/null \
+    | awk -v ex="$ex" 'NR > 1 && index(ex, " " $2 " ") == 0 {print $1}' || true
+}
+
+client_summary() {
+  local names count detail
+  names="$(active_client_names)"
+  if [[ -z "$names" ]]; then
+    echo "无"
+    return
+  fi
+  count="$(printf '%s\n' "$names" | wc -l | tr -d ' ')"
+  detail="$(printf '%s\n' "$names" | sort | uniq -c | awk '{printf "%s%s×%s", s, $2, $1; s="、"}')"
+  echo "${count} 个（${detail}）"
+}
+
+# 停止/重启前：若有连接正在使用 VPN，提示会断开；交互终端下需确认（-y 跳过）
+confirm_disruption() {
+  local action="$1" summary ans=""
+  summary="$(client_summary)"
+  if [[ "$summary" == "无" ]]; then
     return 0
   fi
-
-  if is_listening; then
-    owner="$(listener_owner)"
-    echo "无法启动：${SOCKS_HOST}:${SOCKS_PORT} 已被其他程序占用（${owner:-未知程序}），请先关闭该程序。" >&2
-    return 2
+  echo "⚠️  当前有 ${summary} 连接正在通过 VPN，${action}会断开它们（如 SSH 会话、文件传输、VS Code Remote）。"
+  if (( ASSUME_YES )) || [[ ! -t 0 ]]; then
+    return 0
   fi
+  printf "确定要%s吗？[y/N] " "$action"
+  IFS= read -r ans || ans=""
+  case "$ans" in
+    y|Y|yes|YES) return 0 ;;
+  esac
+  echo "已取消。"
+  exit 1
+}
+
+print_stuck_hint() {
+  local age="$1"
+  if (( age >= STUCK_SECONDS )); then
+    echo "⚠️  已超过 ${STUCK_SECONDS} 秒仍未就绪，可能已卡住，建议运行 campus-vpn restart（日志: campus-vpn logs）。"
+  else
+    echo "可运行 campus-vpn logs -f 查看进度。"
+  fi
+}
+
+print_duplicate_warning() {
+  if (( ${#PIDS[@]} > 1 )); then
+    echo "⚠️  检测到 ${#PIDS[@]} 个 campus-vpn 实例同时存在（PID: ${PIDS[*]}），建议运行 campus-vpn restart 清理并重新连接。" >&2
+  fi
+}
+
+# 启动前检测：返回 0=已有实例在运行/登录中；1=未运行，可以启动；2=端口被其他程序占用
+check_existing() {
+  local owner age
+  compute_state
+  case "$STATE" in
+    running)
+      print_duplicate_warning
+      age="$(proc_age_seconds "${PIDS[0]}")"
+      echo "campus-vpn 已在运行中（PID: ${PIDS[*]}，已运行 $(format_duration "$age")，${SOCKS_HOST}:${SOCKS_PORT} 已监听），无需重复启动。"
+      echo "如连接异常（如睡眠唤醒后不通），可运行 campus-vpn check 检查，或 campus-vpn restart 重连。"
+      return 0
+      ;;
+    connecting)
+      print_duplicate_warning
+      age="$(proc_age_seconds "${PIDS[0]}")"
+      echo "campus-vpn 正在启动/登录中（PID: ${PIDS[*]}，已等待 $(format_duration "$age")，${SOCKS_HOST}:${SOCKS_PORT} 尚未就绪），无需重复启动。"
+      print_stuck_hint "$age"
+      return 0
+      ;;
+    occupied)
+      owner="$(listener_owner)"
+      echo "无法启动：${SOCKS_HOST}:${SOCKS_PORT} 已被其他程序占用（${owner:-未知程序}），请先关闭该程序。" >&2
+      return 2
+      ;;
+  esac
   return 1
 }
 
 release_lock() {
   rm -rf "$LOCK_DIR" 2>/dev/null || true
+  LOCK_HELD=0
 }
 
 # 启动锁：防止同时在多个终端执行 campus-vpn 导致并发重复启动
 acquire_lock() {
   local holder=""
+  if (( LOCK_HELD )); then
+    return 0
+  fi
   umask 077
   mkdir -p "$STATE_DIR"
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -141,21 +306,21 @@ acquire_lock() {
       sleep 0.1
     done
     if is_campus_vpn_script_pid "$holder"; then
-      echo "另一个 campus-vpn 启动流程正在进行中（PID: ${holder}），请勿重复启动；稍后可运行 campus-vpn status 查看结果。" >&2
+      echo "另一个 campus-vpn 启动/重启流程正在进行中（PID: ${holder}），请勿重复启动；稍后可运行 campus-vpn status 查看结果。" >&2
       exit 1
     fi
     rm -rf "$LOCK_DIR"
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-      echo "无法获取启动锁，请稍后重试。" >&2
-      exit 1
+      die "无法获取启动锁，请稍后重试。"
     fi
   fi
   echo "$$" > "$LOCK_DIR/pid"
+  LOCK_HELD=1
   trap release_lock EXIT
 }
 
 # 先检测、再加锁、加锁后再检测一次（防止两个终端几乎同时启动）
-ensure_not_running() {
+precheck_and_lock() {
   local rc
   rc=0; check_existing || rc=$?
   case "$rc" in
@@ -172,26 +337,382 @@ ensure_not_running() {
 
 load_credentials() {
   if [[ ! -x "$BIN_FILE" ]]; then
-    echo "未找到可执行文件: ${BIN_FILE}（请先运行 ./install.sh）" >&2
-    exit 1
+    die "未找到可执行文件: ${BIN_FILE}（请先运行 ./install.sh）"
   fi
   if [[ ! -f "$CONFIG_FILE" ]]; then
-    echo "未找到配置文件: ${CONFIG_FILE}（请先运行 campus-vpn setup）" >&2
-    exit 1
+    die "未找到配置文件: ${CONFIG_FILE}（请先运行 campus-vpn setup）"
   fi
 
-  VPN_USER="$(security find-generic-password -s "$KEYCHAIN_SERVICE" 2>/dev/null | awk -F'"' '/"acct"<blob>=/ {print $4; exit}')"
+  VPN_USER="$(security find-generic-password -s "$KEYCHAIN_SERVICE" 2>/dev/null | awk -F'"' '/"acct"<blob>=/ {print $4; exit}' || true)"
   VPN_PASS="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null || true)"
 
   if [[ -z "$VPN_USER" || -z "$VPN_PASS" ]]; then
-    echo "尚未配置凭据，请先运行: campus-vpn setup" >&2
-    exit 1
+    die "尚未配置凭据，请先运行: campus-vpn setup"
   fi
 }
 
-cmd="${1:-start}"
+clear_log() {
+  : > "$LOG_FILE" 2>/dev/null || rm -f "$LOG_FILE"
+}
+
+# 停止全部实例（先 SIGTERM 优雅退出，5 秒后仍未退出则 SIGKILL）
+do_stop() {
+  local keep_logs="${1:-0}" pid alive
+  load_pids
+  if (( ${#PIDS[@]} > 0 )); then
+    kill -TERM "${PIDS[@]}" 2>/dev/null || true
+    for _ in $(seq 1 25); do
+      alive=0
+      for pid in "${PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+          alive=1
+        fi
+      done
+      if (( alive == 0 )); then
+        break
+      fi
+      sleep 0.2
+    done
+    for pid in "${PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    done
+  fi
+  rm -f "$PID_FILE"
+  if (( ! keep_logs )); then
+    clear_log
+  fi
+}
+
+# 后台启动 zju-connect，并等待 SOCKS5 端口就绪
+spawn_and_wait() {
+  local timeout="$1" pid i
+  load_credentials
+
+  umask 077
+  mkdir -p "$STATE_DIR"
+  : > "$LOG_FILE"
+
+  nohup env \
+    -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
+    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY \
+    ZJU_CONNECT_USERNAME="$VPN_USER" \
+    ZJU_CONNECT_PASSWORD="$VPN_PASS" \
+    "$BIN_FILE" -config "$CONFIG_FILE" </dev/null >>"$LOG_FILE" 2>&1 &
+  pid=$!
+  disown "$pid" 2>/dev/null || true
+  echo "$pid" > "$PID_FILE"
+
+  for (( i = 0; i < timeout * 4; i++ )); do
+    if is_listening; then
+      echo "campus-vpn 已在后台启动成功（PID: ${pid}，监听 ${SOCKS_HOST}:${SOCKS_PORT}）。"
+      echo "现在可以放心关闭终端窗口；回到校内后运行 campus-vpn stop 即可。"
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$PID_FILE"
+      echo "campus-vpn 启动失败，最近日志：" >&2
+      tail -n 20 "$LOG_FILE" >&2 || true
+      exit 1
+    fi
+    sleep 0.25
+  done
+
+  echo "等待 ${timeout} 秒后 ${SOCKS_HOST}:${SOCKS_PORT} 仍未就绪（PID ${pid} 仍在登录中）。" >&2
+  echo "可运行 campus-vpn logs -f 查看进度；需要交互输入验证码请改用 campus-vpn fg；卡住可运行 campus-vpn restart。" >&2
+  exit 1
+}
+
+run_restart() {
+  local timeout="$1" rc count
+  load_pids
+  if (( ${#PIDS[@]} > 0 )); then
+    confirm_disruption "重启"
+  fi
+  acquire_lock
+  load_pids
+  count=${#PIDS[@]}
+  if (( count > 0 )); then
+    do_stop 0
+    echo "已停止旧实例（${count} 个），正在重新登录…"
+  else
+    echo "campus-vpn 当前未运行，直接启动…"
+  fi
+  rc=0; check_existing || rc=$?
+  case "$rc" in
+    0) die "旧实例未能完全停止，请稍后重试。" ;;
+    2) exit 1 ;;
+  esac
+  spawn_and_wait "$timeout"
+}
+
+run_with_timeout() {
+  local secs="$1" p w rc=0
+  shift
+  "$@" &
+  p=$!
+  ( sleep "$secs"; kill -TERM "$p" 2>/dev/null ) >/dev/null 2>&1 &
+  w=$!
+  wait "$p" || rc=$?
+  kill "$w" 2>/dev/null || true
+  wait "$w" 2>/dev/null || true
+  return "$rc"
+}
+
+print_details() {
+  local server account log_info
+  server="$(awk -F'"' '/^[[:space:]]*server_address[[:space:]]*=/ {print $2; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
+  account="$(security find-generic-password -s "$KEYCHAIN_SERVICE" 2>/dev/null | awk -F'"' '/"acct"<blob>=/ {print $4; exit}' || true)"
+  if [[ -f "$LOG_FILE" ]]; then
+    log_info="${LOG_FILE}（$(wc -l < "$LOG_FILE" | tr -d ' ') 行）"
+  else
+    log_info="${LOG_FILE}（不存在）"
+  fi
+  echo "  脚本版本 : ${SCRIPT_VERSION}"
+  echo "  VPN 网关 : ${server:-未配置}"
+  echo "  账号     : ${account:-未配置（运行 campus-vpn setup）}"
+  echo "  SOCKS5   : ${SOCKS_HOST}:${SOCKS_PORT}"
+  echo "  配置文件 : ${CONFIG_FILE}"
+  echo "  日志文件 : ${log_info}"
+  echo "  活动连接 : $(client_summary)"
+}
+
+# ---------------- 命令分发 ----------------
+if (( $# == 0 )); then
+  cmd="start"
+else
+  case "$1" in
+    -h|--help) cmd="help"; shift ;;
+    -V|--version) cmd="version"; shift ;;
+    -*) cmd="start" ;;
+    *) cmd="$1"; shift ;;
+  esac
+fi
 
 case "$cmd" in
+  start)
+    timeout="$DEFAULT_START_TIMEOUT"
+    force=0
+    while (( $# > 0 )); do
+      case "$1" in
+        -t|--timeout)
+          (( $# >= 2 )) || usage_error "$1 需要参数"
+          require_positive_int "$1" "$2"; timeout="$2"; shift 2 ;;
+        --timeout=*) timeout="${1#*=}"; require_positive_int --timeout "$timeout"; shift ;;
+        -f|--force) force=1; shift ;;
+        -y|--yes) ASSUME_YES=1; shift ;;
+        *) usage_error "start 不支持的参数: $1" ;;
+      esac
+    done
+    if (( force )); then
+      run_restart "$timeout"
+    else
+      precheck_and_lock
+      spawn_and_wait "$timeout"
+    fi
+    ;;
+
+  restart)
+    timeout="$DEFAULT_START_TIMEOUT"
+    while (( $# > 0 )); do
+      case "$1" in
+        -t|--timeout)
+          (( $# >= 2 )) || usage_error "$1 需要参数"
+          require_positive_int "$1" "$2"; timeout="$2"; shift 2 ;;
+        --timeout=*) timeout="${1#*=}"; require_positive_int --timeout "$timeout"; shift ;;
+        -y|--yes) ASSUME_YES=1; shift ;;
+        *) usage_error "restart 不支持的参数: $1" ;;
+      esac
+    done
+    run_restart "$timeout"
+    ;;
+
+  stop)
+    keep_logs=0
+    while (( $# > 0 )); do
+      case "$1" in
+        -y|--yes) ASSUME_YES=1; shift ;;
+        --keep-logs) keep_logs=1; shift ;;
+        *) usage_error "stop 不支持的参数: $1" ;;
+      esac
+    done
+    load_pids
+    if (( ${#PIDS[@]} == 0 )); then
+      if (( ! keep_logs )); then
+        clear_log
+      fi
+      echo "campus-vpn 当前未运行。"
+      exit 0
+    fi
+    confirm_disruption "停止"
+    count=${#PIDS[@]}
+    do_stop "$keep_logs"
+    if (( keep_logs )); then
+      echo "campus-vpn 已停止（共 ${count} 个实例），日志已保留: ${LOG_FILE}"
+    else
+      echo "campus-vpn 已停止（共 ${count} 个实例）并已清空会话日志（校内 SSH 现已恢复自动直连）。"
+    fi
+    ;;
+
+  status)
+    quiet=0
+    verbose=0
+    while (( $# > 0 )); do
+      case "$1" in
+        -q|--quiet) quiet=1; shift ;;
+        -v|--verbose) verbose=1; shift ;;
+        *) usage_error "status 不支持的参数: $1" ;;
+      esac
+    done
+    compute_state
+    case "$STATE" in
+      running) code=0 ;;
+      stopped) code=1 ;;
+      connecting) code=2 ;;
+      *) code=3 ;;
+    esac
+    if (( ! quiet )); then
+      print_duplicate_warning
+      case "$STATE" in
+        running)
+          age="$(proc_age_seconds "${PIDS[0]}")"
+          echo "campus-vpn 正在运行（PID: ${PIDS[*]}，已运行 $(format_duration "$age")，${SOCKS_HOST}:${SOCKS_PORT} 已监听，校内 SSH 将自动走 VPN）"
+          ;;
+        connecting)
+          age="$(proc_age_seconds "${PIDS[0]}")"
+          echo "campus-vpn 正在启动/登录中（PID: ${PIDS[*]}，已等待 $(format_duration "$age")，${SOCKS_HOST}:${SOCKS_PORT} 尚未就绪）"
+          print_stuck_hint "$age"
+          ;;
+        occupied)
+          owner="$(listener_owner)"
+          echo "campus-vpn 未运行，但 ${SOCKS_HOST}:${SOCKS_PORT} 被其他程序占用（${owner:-未知程序}）"
+          ;;
+        *)
+          echo "campus-vpn 未运行（${SOCKS_HOST}:${SOCKS_PORT} 未监听，校内 SSH 将自动直连）"
+          ;;
+      esac
+      if (( verbose )); then
+        print_details
+      fi
+    fi
+    exit "$code"
+    ;;
+
+  check)
+    target=""
+    ctimeout="$DEFAULT_CHECK_TIMEOUT"
+    while (( $# > 0 )); do
+      case "$1" in
+        -t|--timeout)
+          (( $# >= 2 )) || usage_error "$1 需要参数"
+          require_positive_int "$1" "$2"; ctimeout="$2"; shift 2 ;;
+        --timeout=*) ctimeout="${1#*=}"; require_positive_int --timeout "$ctimeout"; shift ;;
+        -*) usage_error "check 不支持的参数: $1" ;;
+        *)
+          [[ -z "$target" ]] || usage_error "check 只能指定一个目标"
+          target="$1"; shift ;;
+      esac
+    done
+    target="${target:-${CAMPUS_VPN_CHECK_TARGET:-$DEFAULT_CHECK_TARGET}}"
+    ok=1
+    compute_state
+    case "$STATE" in
+      running)
+        age="$(proc_age_seconds "${PIDS[0]}")"
+        echo "✅ 进程运行中（PID: ${PIDS[*]}，已运行 $(format_duration "$age")）"
+        echo "✅ SOCKS5 ${SOCKS_HOST}:${SOCKS_PORT} 已监听"
+        ;;
+      connecting)
+        age="$(proc_age_seconds "${PIDS[0]}")"
+        echo "✅ 进程存在（PID: ${PIDS[*]}）"
+        echo "❌ SOCKS5 ${SOCKS_HOST}:${SOCKS_PORT} 尚未就绪（已等待 $(format_duration "$age")）"
+        print_stuck_hint "$age"
+        ok=0
+        ;;
+      occupied)
+        owner="$(listener_owner)"
+        echo "❌ campus-vpn 未运行"
+        echo "❌ ${SOCKS_HOST}:${SOCKS_PORT} 被其他程序占用（${owner:-未知程序}）"
+        ok=0
+        ;;
+      *)
+        echo "❌ campus-vpn 未运行（运行 campus-vpn 启动）"
+        ok=0
+        ;;
+    esac
+    if [[ "$STATE" == "running" ]]; then
+      if [[ -n "$target" ]]; then
+        [[ "$target" == *:* ]] || usage_error "测试目标格式应为 主机:端口，收到: '$target'"
+        host="${target%:*}"
+        port="${target##*:}"
+        host="${host#[}"
+        host="${host%]}"
+        [[ "$port" =~ ^[0-9]+$ ]] || usage_error "测试目标端口无效: '$port'"
+        if run_with_timeout "$ctimeout" /usr/bin/nc -X 5 -x "${SOCKS_HOST}:${SOCKS_PORT}" -z -w "$ctimeout" "$host" "$port" >/dev/null 2>&1; then
+          echo "✅ 通过隧道连接 ${host}:${port} 成功（VPN 隧道工作正常）"
+        else
+          echo "❌ 通过隧道连接 ${host}:${port} 失败（${ctimeout} 秒内未连通）"
+          echo "   可能是目标主机不可达，或 VPN 隧道已失效（如睡眠唤醒/切换网络后）；建议运行 campus-vpn restart"
+          ok=0
+        fi
+      else
+        echo "ℹ️  未指定测试目标，已跳过隧道连通性测试（用法: campus-vpn check 主机:端口，或设置环境变量 CAMPUS_VPN_CHECK_TARGET）"
+      fi
+    fi
+    if (( ok )); then
+      exit 0
+    fi
+    exit 1
+    ;;
+
+  logs)
+    lines=50
+    follow=0
+    while (( $# > 0 )); do
+      case "$1" in
+        -n|--lines)
+          (( $# >= 2 )) || usage_error "$1 需要参数"
+          require_positive_int "$1" "$2"; lines="$2"; shift 2 ;;
+        --lines=*) lines="${1#*=}"; require_positive_int --lines "$lines"; shift ;;
+        -f|--follow) follow=1; shift ;;
+        *) usage_error "logs 不支持的参数: $1" ;;
+      esac
+    done
+    if [[ ! -f "$LOG_FILE" ]]; then
+      if (( follow )); then
+        umask 077
+        mkdir -p "$STATE_DIR"
+        : > "$LOG_FILE"
+      else
+        echo "暂无日志文件: ${LOG_FILE}"
+        exit 0
+      fi
+    fi
+    if (( follow )); then
+      exec tail -n "$lines" -f "$LOG_FILE"
+    fi
+    tail -n "$lines" "$LOG_FILE"
+    ;;
+
+  fg)
+    (( $# == 0 )) || usage_error "fg 不支持参数: $1"
+    precheck_and_lock
+    load_credentials
+
+    # exec 后 PID 不变：先记录 PID 再释放锁，使 status/stop/重复启动检测对前台模式同样生效
+    echo "$$" > "$PID_FILE"
+    release_lock
+    trap - EXIT
+
+    exec env \
+      -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
+      -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY \
+      ZJU_CONNECT_USERNAME="$VPN_USER" \
+      ZJU_CONNECT_PASSWORD="$VPN_PASS" \
+      "$BIN_FILE" -config "$CONFIG_FILE"
+    ;;
+
   setup)
     printf "请输入学校 VPN 网关地址（例如 vpn.example.edu.cn，支持直接粘贴 https:// 链接）: "
     IFS= read -r raw_server
@@ -259,66 +780,8 @@ EOF
     echo "现在直接运行 campus-vpn 即可后台连接。"
     ;;
 
-  status)
-    pids=()
-    while IFS= read -r pid; do
-      [[ -n "$pid" ]] && pids+=("$pid")
-    done < <(find_running_pids)
-    if (( ${#pids[@]} > 1 )); then
-      echo "⚠️  检测到 ${#pids[@]} 个重复实例（PID: ${pids[*]}），建议执行 campus-vpn stop 后重新启动。"
-    fi
-    if (( ${#pids[@]} > 0 )) && is_listening; then
-      echo "campus-vpn 正在运行（PID: ${pids[*]}，${SOCKS_HOST}:${SOCKS_PORT} 已监听，校内 SSH 将自动走 VPN）"
-    elif (( ${#pids[@]} > 0 )); then
-      echo "campus-vpn 正在启动/登录中（PID: ${pids[*]}，${SOCKS_HOST}:${SOCKS_PORT} 尚未就绪）"
-    elif is_listening; then
-      owner="$(listener_owner)"
-      echo "campus-vpn 未运行，但 ${SOCKS_HOST}:${SOCKS_PORT} 被其他程序占用（${owner:-未知程序}）"
-    else
-      echo "campus-vpn 未运行（${SOCKS_HOST}:${SOCKS_PORT} 未监听，校内 SSH 将自动直连）"
-    fi
-    ;;
-
-  logs)
-    if [[ -f "$LOG_FILE" ]]; then
-      tail -n 50 "$LOG_FILE"
-    else
-      echo "暂无后台日志文件: ${LOG_FILE}"
-    fi
-    ;;
-
-  stop)
-    pids=()
-    while IFS= read -r pid; do
-      [[ -n "$pid" ]] && pids+=("$pid")
-    done < <(find_running_pids)
-    if (( ${#pids[@]} == 0 )); then
-      : > "$LOG_FILE" 2>/dev/null || true
-      echo "campus-vpn 当前未运行。"
-      exit 0
-    fi
-    kill -TERM "${pids[@]}" 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      alive=0
-      for pid in "${pids[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-          alive=1
-        fi
-      done
-      (( alive == 0 )) && break
-      sleep 0.2
-    done
-    for pid in "${pids[@]}"; do
-      if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
-      fi
-    done
-    rm -f "$PID_FILE"
-    : > "$LOG_FILE" 2>/dev/null || rm -f "$LOG_FILE"
-    echo "campus-vpn 已停止（共 ${#pids[@]} 个实例）并已清空会话日志（校内 SSH 现已恢复自动直连）。"
-    ;;
-
   remove)
+    (( $# == 0 )) || usage_error "remove 不支持参数: $1"
     if security delete-generic-password -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; then
       echo "已从 macOS 钥匙串删除 ${KEYCHAIN_SERVICE} 凭据。"
     else
@@ -326,67 +789,18 @@ EOF
     fi
     ;;
 
-  start)
-    ensure_not_running
-    load_credentials
-
-    umask 077
-    mkdir -p "$STATE_DIR"
-    : > "$LOG_FILE"
-
-    nohup env \
-      -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
-      -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY \
-      ZJU_CONNECT_USERNAME="$VPN_USER" \
-      ZJU_CONNECT_PASSWORD="$VPN_PASS" \
-      "$BIN_FILE" -config "$CONFIG_FILE" </dev/null >>"$LOG_FILE" 2>&1 &
-    pid=$!
-    disown "$pid" 2>/dev/null || true
-    echo "$pid" > "$PID_FILE"
-
-    for _ in $(seq 1 40); do
-      if is_listening; then
-        echo "campus-vpn 已在后台启动成功（PID: ${pid}，监听 ${SOCKS_HOST}:${SOCKS_PORT}）。"
-        echo "现在可以放心关闭这个终端窗口；回校内后运行 campus-vpn stop 即可。"
-        exit 0
-      fi
-      if ! kill -0 "$pid" 2>/dev/null; then
-        rm -f "$PID_FILE"
-        echo "campus-vpn 启动失败，最近日志：" >&2
-        tail -n 20 "$LOG_FILE" >&2
-        exit 1
-      fi
-      sleep 0.25
-    done
-
-    echo "等待 ${SOCKS_HOST}:${SOCKS_PORT} 监听超时（进程 PID ${pid} 仍在登录中），请运行 campus-vpn logs 查看详情。" >&2
-    exit 1
+  version)
+    echo "campus-vpn ${SCRIPT_VERSION}"
+    if [[ -x "$BIN_FILE" ]]; then
+      "$BIN_FILE" --version 2>/dev/null || true
+    fi
     ;;
 
-  fg)
-    ensure_not_running
-    load_credentials
-
-    # exec 后 PID 不变：先记录 PID 再释放锁，使 status/stop/重复启动检测对前台模式同样生效
-    echo "$$" > "$PID_FILE"
-    release_lock
-    trap - EXIT
-
-    exec env \
-      -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
-      -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY \
-      ZJU_CONNECT_USERNAME="$VPN_USER" \
-      ZJU_CONNECT_PASSWORD="$VPN_PASS" \
-      "$BIN_FILE" -config "$CONFIG_FILE"
-    ;;
-
-  -h|--help|help)
+  help)
     usage
     ;;
 
   *)
-    echo "未知参数: ${cmd}" >&2
-    usage >&2
-    exit 1
+    usage_error "未知命令: ${cmd}"
     ;;
 esac

@@ -98,15 +98,35 @@ Match host 10.*,*.example.edu.cn exec "/usr/bin/nc -z 127.0.0.1 11080 >/dev/null
 ## 日常命令
 
 ```bash
-campus-vpn          # 后台连接校园网（启动成功后可直接关掉终端）
-campus-vpn stop     # 断开并清空会话日志（回到校内时运行，SSH 立即恢复直连）
-campus-vpn status   # 查看当前是否运行及监听状态
-campus-vpn logs     # 查看最近运行日志（排查连接问题）
-campus-vpn fg       # 前台运行（学校需要图形/短信验证码交互时使用）
-campus-vpn setup    # 重新配置网关或更新钥匙串密码
-campus-vpn remove   # 从 macOS 钥匙串删除保存的凭据
-./install.sh --uninstall  # 卸载二进制与脚本
+campus-vpn                  # 后台连接（已在运行/登录中则保持不变，不会重复启动；成功后可直接关终端）
+campus-vpn restart          # 断线重连：停止全部旧实例并重新登录（睡眠唤醒/切换网络后"连着但不通"时用）
+campus-vpn stop             # 断开并清空会话日志（回到校内时运行，SSH 立即恢复直连）
+campus-vpn status           # 查看状态（运行中 / 登录中 / 未运行 / 端口被占用）
+campus-vpn check 主机:端口  # 健康检查：进程 → 端口 → 通过隧道实际连接一台校内服务器
+campus-vpn logs -f          # 实时查看日志
+campus-vpn fg               # 前台运行（学校需要图形/短信验证码交互时使用）
+campus-vpn setup            # 重新配置网关或更新钥匙串密码
+campus-vpn remove           # 从 macOS 钥匙串删除保存的凭据
+campus-vpn help             # 查看全部命令与选项
+./install.sh --uninstall    # 卸载二进制与脚本
 ```
+
+### 完整命令与选项
+
+| 命令 | 选项 | 说明 |
+| :--- | :--- | :--- |
+| `start`（默认） | `-t, --timeout 秒`（默认 10）<br>`-f, --force` 强制重启<br>`-y, --yes` | 已有实例在运行或登录中时保留现有实例；多个终端同时执行也只会启动一个 |
+| `restart` | `-t, --timeout 秒`<br>`-y, --yes` | 停止全部旧实例（含重复实例）后重新登录 |
+| `stop` | `-y, --yes`<br>`--keep-logs` 保留日志 | 停止全部实例；默认清空会话日志 |
+| `status` | `-v, --verbose` 详细信息<br>`-q, --quiet` 只返回退出码 | 退出码：`0` 运行中 / `1` 未运行 / `2` 登录中 / `3` 端口被其他程序占用 |
+| `check [主机:端口]` | `-t, --timeout 秒`（默认 5） | 未指定目标时使用环境变量 `CAMPUS_VPN_CHECK_TARGET` |
+| `logs` | `-n, --lines 行数`（默认 50）<br>`-f, --follow` | 查看 / 跟踪日志 |
+| `fg` / `setup` / `remove` | — | 前台运行 / 配置凭据 / 删除凭据 |
+| `version` / `help` | `-V` / `-h` | 版本 / 帮助 |
+
+> **安全提示**：`stop` / `restart` 时如果检测到有 SSH、文件传输或 VS Code Remote 正在通过 VPN，会先提示将断开哪些连接，并在交互终端中要求确认（`-y` 跳过确认）。
+>
+> **推荐**：在 `~/.zprofile` 里加一行 `export CAMPUS_VPN_CHECK_TARGET="10.x.x.x:22"`（换成你常用的校内服务器），之后直接运行 `campus-vpn check` 即可一键判断隧道是否真的可用。
 
 ---
 

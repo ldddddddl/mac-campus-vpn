@@ -77,6 +77,8 @@ cat <<'EOF'
 
 日常使用：
   - 校外连接（后台运行，可直接关终端）：campus-vpn
+  - 断线重连（睡眠唤醒/切换网络后）  ：campus-vpn restart
   - 回校断开（自动恢复校内直连 SSH）  ：campus-vpn stop
-  - 查看运行状态 / 日志               ：campus-vpn status / campus-vpn logs
+  - 状态 / 健康检查 / 日志            ：campus-vpn status / campus-vpn check 主机:端口 / campus-vpn logs -f
+  - 全部命令与选项                    ：campus-vpn help
 EOF
