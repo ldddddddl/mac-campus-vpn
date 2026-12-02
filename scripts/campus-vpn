@@ -8,24 +8,12 @@ BIN_FILE="$HOME/.local/bin/zju-connect"
 STATE_DIR="$HOME/.local/state/campus-vpn"
 PID_FILE="$STATE_DIR/campus-vpn.pid"
 LOG_FILE="$STATE_DIR/campus-vpn.log"
+LOCK_DIR="$STATE_DIR/start.lock"
 
-usage() {
-  cat <<'EOF'
-Usage:
-  campus-vpn [start]  Start campus VPN in background (safe to close Terminal)
-  campus-vpn stop     Stop background VPN & wipe session logs (SSH auto-switches to direct)
-  campus-vpn status   Check whether VPN is running
-  campus-vpn logs     Show recent VPN logs
-  campus-vpn fg       Run VPN in foreground (for interactive 2FA/captcha or debugging)
-  campus-vpn setup    Configure VPN gateway & store credentials securely in macOS Keychain
-  campus-vpn remove   Remove stored credentials from macOS Keychain
-EOF
-}
-
+# 从配置文件读取 socks_bind（默认 127.0.0.1:11080）
 get_socks_host_port() {
-  local bind="127.0.0.1:11080"
+  local bind="127.0.0.1:11080" parsed
   if [[ -f "$CONFIG_FILE" ]]; then
-    local parsed
     parsed="$(awk -F'"' '/^[[:space:]]*socks_bind[[:space:]]*=/ {print $2; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
     if [[ -n "$parsed" ]]; then
       bind="$parsed"
@@ -37,23 +25,149 @@ get_socks_host_port() {
     SOCKS_HOST="127.0.0.1"
   fi
 }
+get_socks_host_port
+
+usage() {
+  cat <<'EOF'
+Usage:
+  campus-vpn [start]  Start campus VPN in background (safe to close Terminal; skipped if already running)
+  campus-vpn stop     Stop all VPN instances & wipe session logs (SSH auto-switches back to direct mode)
+  campus-vpn status   Check whether VPN is running / connecting
+  campus-vpn logs     Show recent VPN logs
+  campus-vpn fg       Run VPN in foreground (for interactive debugging; skipped if already running)
+  campus-vpn setup    Configure VPN gateway & store credentials securely in macOS Keychain
+  campus-vpn remove   Remove stored credentials from macOS Keychain
+EOF
+}
 
 is_listening() {
-  get_socks_host_port
   /usr/bin/nc -z "$SOCKS_HOST" "$SOCKS_PORT" >/dev/null 2>&1
 }
 
-find_running_pid() {
+proc_comm() {
+  ps -o comm= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
+}
+
+# 判断 PID 是否为 zju-connect 进程本体（按可执行文件名判断，防止 PID 复用或 pgrep 自身误判）
+is_vpn_pid() {
+  local pid="${1:-}" comm
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  comm="$(proc_comm "$pid")"
+  [[ "${comm##*/}" == "zju-connect" ]]
+}
+
+# 判断 PID 是否为 campus-vpn 脚本自身（启动锁持有者 / fg 模式 exec 前的短暂窗口）
+is_campus_vpn_script_pid() {
+  local pid="${1:-}" comm cmdline
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  comm="$(proc_comm "$pid")"
+  case "${comm##*/}" in
+    bash|sh|zsh|-bash|-zsh) ;;
+    *) return 1 ;;
+  esac
+  cmdline="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+  [[ "$cmdline" == *campus-vpn* ]]
+}
+
+# 列出所有正在运行（含正在登录中）的实例 PID，自动去重并清理失效的 PID 文件
+find_running_pids() {
+  local pids=() pid
   if [[ -f "$PID_FILE" ]]; then
-    local pid
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      echo "$pid"
-      return 0
+    if is_vpn_pid "$pid" || is_campus_vpn_script_pid "$pid"; then
+      pids+=("$pid")
+    else
+      rm -f "$PID_FILE"
     fi
-    rm -f "$PID_FILE"
   fi
-  pgrep -u "$USER" -f "$BIN_FILE -config $CONFIG_FILE" 2>/dev/null | head -n 1 || true
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    is_vpn_pid "$pid" || continue
+    [[ " ${pids[*]:-} " == *" $pid "* ]] || pids+=("$pid")
+  done < <(pgrep -u "$(id -u)" -f "$BIN_FILE -config" 2>/dev/null || true)
+  if (( ${#pids[@]} > 0 )); then
+    printf '%s\n' "${pids[@]}"
+  fi
+}
+
+listener_owner() {
+  lsof -nP -iTCP:"$SOCKS_PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR==2 {print $1 " (PID " $2 ")"; exit}' || true
+}
+
+# 启动前检测：返回 0=已有实例在运行/连接中；1=未运行，可以启动；2=端口被其他程序占用
+check_existing() {
+  local pids=() pid pid_list owner
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && pids+=("$pid")
+  done < <(find_running_pids)
+
+  if (( ${#pids[@]} > 0 )); then
+    pid_list="${pids[*]}"
+    if (( ${#pids[@]} > 1 )); then
+      echo "⚠️  检测到 ${#pids[@]} 个 campus-vpn 实例同时存在（PID: ${pid_list}），建议执行 campus-vpn stop 全部清理后再启动。" >&2
+    fi
+    if is_listening; then
+      echo "campus-vpn 已在运行中（PID: ${pid_list}，${SOCKS_HOST}:${SOCKS_PORT} 已监听），无需重复启动。"
+    else
+      echo "campus-vpn 正在启动/登录中（PID: ${pid_list}，${SOCKS_HOST}:${SOCKS_PORT} 尚未就绪），无需重复启动。"
+      echo "可运行 campus-vpn logs 查看进度；若长时间卡住，请先 campus-vpn stop 再重新启动。"
+    fi
+    return 0
+  fi
+
+  if is_listening; then
+    owner="$(listener_owner)"
+    echo "无法启动：${SOCKS_HOST}:${SOCKS_PORT} 已被其他程序占用（${owner:-未知程序}），请先关闭该程序。" >&2
+    return 2
+  fi
+  return 1
+}
+
+release_lock() {
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+
+# 启动锁：防止同时在多个终端执行 campus-vpn 导致并发重复启动
+acquire_lock() {
+  local holder=""
+  umask 077
+  mkdir -p "$STATE_DIR"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    for _ in 1 2 3 4 5; do
+      holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+      [[ -n "$holder" ]] && break
+      sleep 0.1
+    done
+    if is_campus_vpn_script_pid "$holder"; then
+      echo "另一个 campus-vpn 启动流程正在进行中（PID: ${holder}），请勿重复启动；稍后可运行 campus-vpn status 查看结果。" >&2
+      exit 1
+    fi
+    rm -rf "$LOCK_DIR"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      echo "无法获取启动锁，请稍后重试。" >&2
+      exit 1
+    fi
+  fi
+  echo "$$" > "$LOCK_DIR/pid"
+  trap release_lock EXIT
+}
+
+# 先检测、再加锁、加锁后再检测一次（防止两个终端几乎同时启动）
+ensure_not_running() {
+  local rc
+  rc=0; check_existing || rc=$?
+  case "$rc" in
+    0) exit 0 ;;
+    2) exit 1 ;;
+  esac
+  acquire_lock
+  rc=0; check_existing || rc=$?
+  case "$rc" in
+    0) exit 0 ;;
+    2) exit 1 ;;
+  esac
 }
 
 load_credentials() {
@@ -73,15 +187,6 @@ load_credentials() {
     echo "尚未配置凭据，请先运行: campus-vpn setup" >&2
     exit 1
   fi
-}
-
-normalize_server_host() {
-  local raw="$1"
-  raw="${raw#https://}"
-  raw="${raw#http://}"
-  raw="${raw%%/*}"
-  raw="${raw%%:*}"
-  printf '%s' "$raw"
 }
 
 cmd="${1:-start}"
@@ -155,14 +260,20 @@ EOF
     ;;
 
   status)
-    get_socks_host_port
-    pid="$(find_running_pid)"
-    if is_listening; then
-      if [[ -n "$pid" ]]; then
-        echo "campus-vpn 正在运行（PID: ${pid}，${SOCKS_HOST}:${SOCKS_PORT} 已监听，校内 SSH 将自动走 VPN）"
-      else
-        echo "campus-vpn 正在运行（${SOCKS_HOST}:${SOCKS_PORT} 已监听，校内 SSH 将自动走 VPN）"
-      fi
+    pids=()
+    while IFS= read -r pid; do
+      [[ -n "$pid" ]] && pids+=("$pid")
+    done < <(find_running_pids)
+    if (( ${#pids[@]} > 1 )); then
+      echo "⚠️  检测到 ${#pids[@]} 个重复实例（PID: ${pids[*]}），建议执行 campus-vpn stop 后重新启动。"
+    fi
+    if (( ${#pids[@]} > 0 )) && is_listening; then
+      echo "campus-vpn 正在运行（PID: ${pids[*]}，${SOCKS_HOST}:${SOCKS_PORT} 已监听，校内 SSH 将自动走 VPN）"
+    elif (( ${#pids[@]} > 0 )); then
+      echo "campus-vpn 正在启动/登录中（PID: ${pids[*]}，${SOCKS_HOST}:${SOCKS_PORT} 尚未就绪）"
+    elif is_listening; then
+      owner="$(listener_owner)"
+      echo "campus-vpn 未运行，但 ${SOCKS_HOST}:${SOCKS_PORT} 被其他程序占用（${owner:-未知程序}）"
     else
       echo "campus-vpn 未运行（${SOCKS_HOST}:${SOCKS_PORT} 未监听，校内 SSH 将自动直连）"
     fi
@@ -177,25 +288,34 @@ EOF
     ;;
 
   stop)
-    pid="$(find_running_pid)"
-    if [[ -z "$pid" ]]; then
+    pids=()
+    while IFS= read -r pid; do
+      [[ -n "$pid" ]] && pids+=("$pid")
+    done < <(find_running_pids)
+    if (( ${#pids[@]} == 0 )); then
       : > "$LOG_FILE" 2>/dev/null || true
       echo "campus-vpn 当前未运行。"
       exit 0
     fi
-    kill -TERM "$pid" 2>/dev/null || true
+    kill -TERM "${pids[@]}" 2>/dev/null || true
     for _ in $(seq 1 20); do
-      if ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
+      alive=0
+      for pid in "${pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+          alive=1
+        fi
+      done
+      (( alive == 0 )) && break
       sleep 0.2
     done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -KILL "$pid" 2>/dev/null || true
-    fi
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+    done
     rm -f "$PID_FILE"
     : > "$LOG_FILE" 2>/dev/null || rm -f "$LOG_FILE"
-    echo "campus-vpn 已停止并已清空会话日志（校内 SSH 现已恢复自动直连）。"
+    echo "campus-vpn 已停止（共 ${#pids[@]} 个实例）并已清空会话日志（校内 SSH 现已恢复自动直连）。"
     ;;
 
   remove)
@@ -207,13 +327,7 @@ EOF
     ;;
 
   start)
-    get_socks_host_port
-    if is_listening; then
-      pid="$(find_running_pid)"
-      echo "campus-vpn 已在运行中（PID: ${pid:-未知}，${SOCKS_HOST}:${SOCKS_PORT} 已监听）。"
-      exit 0
-    fi
-
+    ensure_not_running
     load_credentials
 
     umask 077
@@ -233,7 +347,7 @@ EOF
     for _ in $(seq 1 40); do
       if is_listening; then
         echo "campus-vpn 已在后台启动成功（PID: ${pid}，监听 ${SOCKS_HOST}:${SOCKS_PORT}）。"
-        echo "现在可以放心关闭终端窗口；回到校内后运行 campus-vpn stop 即可自动恢复直连。"
+        echo "现在可以放心关闭这个终端窗口；回校内后运行 campus-vpn stop 即可。"
         exit 0
       fi
       if ! kill -0 "$pid" 2>/dev/null; then
@@ -245,18 +359,18 @@ EOF
       sleep 0.25
     done
 
-    echo "等待 ${SOCKS_HOST}:${SOCKS_PORT} 监听超时，请运行 campus-vpn logs 查看详情。" >&2
+    echo "等待 ${SOCKS_HOST}:${SOCKS_PORT} 监听超时（进程 PID ${pid} 仍在登录中），请运行 campus-vpn logs 查看详情。" >&2
     exit 1
     ;;
 
   fg)
-    get_socks_host_port
-    if is_listening; then
-      echo "${SOCKS_HOST}:${SOCKS_PORT} 已被占用（campus-vpn 可能已在运行）。" >&2
-      exit 1
-    fi
-
+    ensure_not_running
     load_credentials
+
+    # exec 后 PID 不变：先记录 PID 再释放锁，使 status/stop/重复启动检测对前台模式同样生效
+    echo "$$" > "$PID_FILE"
+    release_lock
+    trap - EXIT
 
     exec env \
       -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
